@@ -2,8 +2,8 @@
 
 [English](initramfs-flow.md) | 简体中文
 
-本文描述 NanoKVM Cube/PCIe 和 Pro（SD/eMMC）共用实现的实际启动顺序、一次性启动模式、Recovery 的挂载边界，
-以及 OpenEmbedded 构建入口。这里的“未挂载”专指 SD 卡块分区；initramfs 自身仍会
+本文介绍 NanoKVM Cube/PCIe 和 Pro（SD/eMMC）的启动顺序、Go 和 PicoKVM 的接入方式，
+以及 OpenEmbedded 构建入口。这里的“未挂载”专指 SD 卡块分区。initramfs 自身仍会
 挂载 `/proc`、`/sys`、`/dev`、`/run`、configfs 和 tmpfs 等伪文件系统。
 
 ## 产物组成
@@ -193,6 +193,27 @@ Recovery 空闲状态仍会挂载以下非 SD 文件系统：
 | configfs | 创建 USB mass-storage 与 CDC ACM gadget |
 | `/run/onekvm-firmware` tmpfs | 固件上传，默认上限为内存的 80% |
 
+## Go 和 PicoKVM 接入
+
+Go 和 PicoKVM 在各自的 initramfs 中加载 `20-recovery`。PicoKVM 可用内核参数
+`onekvm_recovery=1` 主动进入 Recovery，`/status` 返回 `"firmware": false`。
+它的 Recovery 压缩包不含离线 RAUC 工具，恢复出厂设置会将 userdata 格式化为 ext4。
+Go 没有以太网，因此不提供 Recovery 网页，也不包含 `recovery.zip`。
+
+机型的 init 加载 `20-recovery` 后，可以设置变量或替换 hook。
+
+| 变量或 hook | 用途 |
+| --- | --- |
+| `ONEKVM_RECOVERY_WEB=0` | 跳过网页载荷，通过 USB 和串口提供恢复功能，Go 使用此设置。 |
+| `ONEKVM_RECOVERY_COUNT_BOOTS=0` | 对无法清除计数的启动跳过重试计数，例如 Go 从 NFS 启动。 |
+| `ONEKVM_RECOVERY_USB_PRODUCT` | 设置机型的 USB 产品名称。 |
+| `recovery_board_enter` | 选定 Recovery 后运行一次，早于恢复服务启动。 |
+| `recovery_board_addresses` | 有效地址变化时接收控制台横幅。 |
+| `recovery_board_usb_ready` | 在 USB gadget 绑定前接收 USB 设备控制器名称。 |
+
+物理 Recovery 控制台使用内核命令行的最后一个串口 `console=`。Go 使用 UART3，
+PicoKVM 使用 `ttyS0`。
+
 ## Recovery 操作对存储的影响
 
 | 操作 | 分区行为 |
@@ -204,6 +225,11 @@ Recovery 空闲状态仍会挂载以下非 SD 文件系统：
 | 安装完整 `.img` | 先校验尾部 512 字节 metadata/hash trailer 与当前介质；解绑 gadget；只读 loop 挂载镜像内 boot FAT，限长写非活动 rootfs 及配套 boot，不写分区表/启动链，短暂读写挂载设备 boot FAT |
 | 重启 | 解绑 USB mass storage，短暂读写挂载 boot FAT 清除启动重试计数，卸载后重启 |
 
+固件文件必须放得进 `/run/onekvm-firmware` 的剩余空间。离线 RAUC 校验器、gzip
+squashfs 解包器、完整的 `od` 和 `dd` 命令及动态库打入压缩包中的 XZ 载荷。
+签名更新包的外层 squashfs 使用 gzip，根文件系统可选用自己的压缩格式。
+新 Cube 镜像使用 128 MiB 的 boot FAT，Recovery 仍支持升级旧版 32 MiB 的 Cube boot 分区。
+
 ## 构建与验证
 
 目标 initramfs、FIT、`recovery.zip`、SD 镜像和 bundle 必须由
@@ -211,15 +237,15 @@ Recovery 空闲状态仍会挂载以下非 SD 文件系统：
 
 ```sh
 cd onekvm-distro
-make image sd
+make build image sd
 ```
 
 完整 NanoKVM 产物使用：
 
 ```sh
 cd onekvm-distro
-make firmware
-make image sd
+make build firmware
+make build image sd
 ```
 
 相关配方为：
@@ -230,6 +256,11 @@ make image sd
 
 仓库内的 `make test` 只运行宿主机单元测试和辅助程序自检，不生成可部署的目标产物。
 OpenEmbedded 产物位于 `onekvm-distro/.oe/`，不进入 Git。
+
+Recovery 的摘要工具和网页服务使用标准 SHA-256。C906 构建用 XTheadVector 0.7.1
+并行计算四个消息调度，压缩仍顺序执行。其他目标使用标量实现。设置
+`ONEKVM_SHA256_SCALAR=1` 可以对照两种实现。`onekvm-recovery-sha256 --self-test`
+覆盖短消息和多块输入，`make test` 把向量实现和标量实现的分片更新与 Python `hashlib` 比较。
 
 Pro 的 SD/eMMC 布局、构建与临时启动限制见 `onekvm-distro/docs/nanokvm-pro-ab-recovery.md`。
 所有写入通过共用 storage-layout resolver 定位 root 介质；未知或冲突布局拒绝写入。

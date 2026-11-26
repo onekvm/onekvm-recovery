@@ -2,8 +2,8 @@
 
 English | [简体中文](initramfs-flow.zh-CN.md)
 
-This document describes the shared NanoKVM Cube/PCIe and Pro (SD/eMMC) boot order, one-shot boot
-mode, Recovery mount boundaries, and OpenEmbedded build entry points. Here,
+This document covers the NanoKVM Cube/PCIe and Pro (SD/eMMC) boot order,
+the Go and PicoKVM integrations, and OpenEmbedded build entry points. Here,
 "unmounted" refers to SD block partitions. The initramfs still mounts pseudo
 filesystems such as `/proc`, `/sys`, `/dev`, `/run`, configfs, and tmpfs.
 
@@ -116,7 +116,7 @@ On an already initialized device, the important path is:
        -> temporarily mount the resolved boot partition read-only, read nextboot-mode.txt, unmount
        -> factory-reset: consume mode, format userdata, resume normal boot
        -> recovery: consume mode, load recovery.zip, remain in initramfs
-       -> no mode: append a boot attempt; attempt 3 enters Recovery, otherwise resume boot
+       -> no mode: append a boot attempt; attempt 10 enters Recovery, otherwise resume boot
   -> 89-partlabel
   -> 90-rootfs (mount selected A/B root, SquashFS or EROFS)
   -> 91-overlayroot (mount userdata and switch_root)
@@ -206,6 +206,28 @@ The idle Recovery environment still mounts these non-SD filesystems:
 | configfs | USB mass-storage and CDC ACM gadget |
 | `/run/onekvm-firmware` tmpfs | firmware upload, capped at 80% of RAM by default |
 
+## Go and PicoKVM board integration
+
+Go and PicoKVM source `20-recovery` from their own initramfs. PicoKVM can use
+`onekvm_recovery=1` on the kernel command line for explicit entry and reports
+`"firmware": false` in `/status`. Its Recovery archive omits the offline RAUC
+tools, and factory reset formats its userdata as ext4. Go has no Ethernet and
+ships without a Recovery web page or `recovery.zip`.
+
+After sourcing `20-recovery`, a board init can set variables or replace hooks.
+
+| Variable or hook | Purpose |
+| --- | --- |
+| `ONEKVM_RECOVERY_WEB=0` | Skip the web payload and offer USB and serial recovery, as on Go. |
+| `ONEKVM_RECOVERY_COUNT_BOOTS=0` | Skip the retry counter for boots that cannot clear it, such as Go with an NFS root. |
+| `ONEKVM_RECOVERY_USB_PRODUCT` | Set the USB product name for the board. |
+| `recovery_board_enter` | Run once when Recovery is selected, before its services start. |
+| `recovery_board_addresses` | Receive the console banner when the active addresses change. |
+| `recovery_board_usb_ready` | Receive the USB device controller name just before the gadget binds. |
+
+The physical Recovery console uses the last serial `console=` on the kernel
+command line. Go uses UART3 and PicoKVM uses `ttyS0`.
+
 ## Storage effects of Recovery actions
 
 | Action | Partition behavior |
@@ -226,6 +248,13 @@ The active slot, partition table and bootloader are preserved. Older Recovery
 versions require a normal `.fwup` upgrade before they can import this compact
 `.img` format; writing the complete image to a new card runs its own firstboot.
 
+The firmware upload must fit in the free space on `/run/onekvm-firmware`.
+The archive groups the offline RAUC verifier, gzip squashfs extractor, full
+`od` and `dd` commands, and their libraries into an XZ payload. Signed bundles
+use gzip for the outer squashfs. The root filesystem has its own compression.
+New Cube images use a 128 MiB boot FAT, and Recovery can still upgrade legacy
+32 MiB Cube boot partitions.
+
 ## Build and verification
 
 The target initramfs, FIT, `recovery.zip`, SD image, and bundle must be built by
@@ -234,11 +263,11 @@ target artifacts outside it:
 
 ```sh
 cd onekvm-distro
-make image sd
+make build image sd
 ```
 
-Use `make firmware` then `make image sd` for the complete NanoKVM output. The relevant recipes
-are:
+Use `make build firmware` followed by `make build image sd` for the complete
+NanoKVM output. The build uses the following recipes.
 
 - `meta-onekvm/recipes-core/images/onekvm-initramfs.bb`
 - `meta-onekvm-bsp/recipes-support/onekvm-recovery/onekvm-recovery_1.0.bb`
@@ -247,6 +276,13 @@ are:
 The repository-level `make test` only runs host unit tests and helper
 self-tests; it does not produce deployable target artifacts. OpenEmbedded
 outputs stay under `onekvm-distro/.oe/` and are not committed.
+
+The Recovery hash helper and web server use standard SHA-256. C906 builds use
+XTheadVector 0.7.1 to compute four message schedules in parallel while keeping
+compression sequential. Other targets use scalar SHA-256. Set
+`ONEKVM_SHA256_SCALAR=1` to compare paths. `onekvm-recovery-sha256 --self-test`
+covers short and multi-block messages, and `make test` checks fragmented
+vector and scalar updates against Python's `hashlib`.
 
 Pro SD/eMMC layouts, builds and temporary boot limits are described in
 `onekvm-distro/docs/nanokvm-pro-ab-recovery.md`. All writes use the shared
