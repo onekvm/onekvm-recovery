@@ -46,18 +46,15 @@ metadata[168:168 + len(machine)] = machine
 body = payload + metadata
 open(path, 'wb').write(body + hashlib.sha256(body).digest())
 PY
-ONEKVM_RECOVERY_LIBRARY_ONLY=1 \
-ONEKVM_RECOVERY_SHA256="$root/onekvm-recovery-sha256" \
-    . "$install"
-onekvm_validate_image_metadata "$work/metadata.img" pro-emmc
-if onekvm_validate_image_metadata "$work/metadata.img" pro-sd 2>/dev/null; then
+ONEKVM_RECOVERY_LIBRARY_ONLY=1 . "$install"
+size=$(stat -c %s "$work/metadata.img")
+onekvm_validate_image_metadata "$work/metadata.img" pro-emmc "$size"
+if onekvm_validate_image_metadata "$work/metadata.img" pro-sd "$size" 2>/dev/null; then
     echo "metadata accepted for wrong storage" >&2
     exit 1
 fi
-printf X | dd of="$work/metadata.img" bs=1 seek=0 conv=notrunc status=none
-if onekvm_validate_image_metadata "$work/metadata.img" pro-emmc 2>/dev/null; then
-    echo "tampered metadata image accepted" >&2
-    exit 1
+if "$root/onekvm-recovery-image" verify "$work/metadata.img" pro-emmc /dev/null 2>/dev/null; then
+    echo "unsigned image accepted" >&2; exit 1
 fi
 
 printf 'nope' >"$work/junk"

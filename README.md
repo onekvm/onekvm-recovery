@@ -37,7 +37,9 @@ session. The independent DHCP option also adds `192.168.233.10/24` by default.
 | Action | What happens |
 | --- | --- |
 | **Reset default user** | Clears Web login accounts. Reboot to set up the login again. |
-| **Firmware image** | On Cube, PCIe, and Pro, a signed `.fwup` or a compatible OneKVM `.img` restores the standby system slot and its boot files while keeping user data. Use an image from a trusted source and check its published SHA-256. |
+| **Firmware image** | On Cube, PCIe, and Pro, a signed `.fwup`, `.img`, `.img.gz`, or `.img.xz` restores the standby system slot and boot files while keeping user data. |
+
+Recovery accepts images from its provisioned publishers. It rejects unsigned and wrong-device images before writing the standby slot. Start a newer Recovery to use signed images on an older system. An offline upload needs enough available memory for the complete decoded image.
 | **Factory reset** | Erases user data and reboots into setup. |
 | **Reboot** | Clears the boot retry counter and tries to start the normal system. |
 

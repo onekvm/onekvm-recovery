@@ -323,6 +323,7 @@ recovery_load_payload() {
     chmod 0755 /usr/sbin/onekvm-recovery-web \
         /usr/sbin/onekvm-recovery-oled \
         /usr/sbin/onekvm-recovery-sha256 \
+        /usr/sbin/onekvm-recovery-image \
         /usr/sbin/onekvm-recovery-install-fwup \
         /usr/sbin/onekvm-recovery-prepare-data 2>/dev/null || true
     chmod 0600 /etc/onekvm-recovery/key.pem 2>/dev/null || true

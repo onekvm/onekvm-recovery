@@ -3,6 +3,7 @@ onekvm-recovery-boot-held
 onekvm-recovery-web
 onekvm-recovery-oled
 onekvm-recovery-sha256
+onekvm-recovery-image
 command-wait-test
 
 onekvm-recovery-network-config
