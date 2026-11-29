@@ -41,16 +41,12 @@ onekvm_root_image_bytes() {
     [ "$blocks" -lt $((1 << (32 - bits))) ] || return 1
     echo $((blocks << bits))
 }
-onekvm_hash() {
-    "${ONEKVM_RECOVERY_SHA256:-/usr/sbin/onekvm-recovery-sha256}" "$@"
-}
 onekvm_validate_image_metadata() {
     image=$1
     expected_media=$2
-    size=$(stat -c %s "$image")
+    size=$3
     trailer_size=512
     metadata_size=480
-    hash_size=32
     [ "$size" -ge "$trailer_size" ] || {
         echo 'image has no OneKVM metadata trailer' >&2; return 1;
     }
@@ -66,9 +62,9 @@ onekvm_validate_image_metadata() {
         echo 'invalid image metadata length' >&2; return 1;
     }
     case "$expected_media" in
-        nanokvm) expected_profile=1; expected_media_id=1 ;;
-        pro-sd) expected_profile=2; expected_media_id=1 ;;
-        pro-emmc) expected_profile=3; expected_media_id=2 ;;
+        nanokvm) expected_profile=1; expected_media_id=1; machine=onekvm-nanokvm ;;
+        pro-sd) expected_profile=2; expected_media_id=1; machine=onekvm-nanokvm-pro ;;
+        pro-emmc) expected_profile=3; expected_media_id=2; machine=onekvm-nanokvm-pro ;;
         *) echo 'unknown target storage media' >&2; return 1 ;;
     esac
     [ "$(od -An -tu1 -j $((trailer + 20)) -N1 "$image" | tr -d ' \n')" = \
@@ -79,19 +75,13 @@ onekvm_validate_image_metadata() {
         "$expected_media_id" ] || {
         echo 'image storage type does not match target device' >&2; return 1;
     }
+    [ "$(onekvm_read_le16 "$image" $((trailer + 164)))" = "${#machine}" ] &&
+        [ "$(od -An -tc -j $((trailer + 168)) -N"${#machine}" "$image" | tr -d ' \n')" = "$machine" ] || {
+        echo 'image machine does not match target device' >&2; return 1;
+    }
     payload_size=$(onekvm_read_le64 "$image" $((trailer + 24)))
     [ "$payload_size" = "$trailer" ] || {
         echo 'image metadata payload length is invalid' >&2; return 1;
-    }
-    expected_payload=$(onekvm_read_hex "$image" $((trailer + 36)) 32)
-    actual_payload=$(onekvm_hash --bytes "$payload_size" "$image")
-    [ "$actual_payload" = "$expected_payload" ] || {
-        echo 'image payload hash mismatch' >&2; return 1;
-    }
-    expected_image=$(onekvm_read_hex "$image" $((size - hash_size)) "$hash_size")
-    actual_image=$(onekvm_hash --bytes $((size - hash_size)) "$image")
-    [ "$actual_image" = "$expected_image" ] || {
-        echo 'image metadata/hash trailer mismatch' >&2; return 1;
     }
 }
 onekvm_detect_bundle() {
@@ -103,11 +93,17 @@ onekvm_detect_bundle() {
         case "$id" in 4d564b4f|50564b4f) echo image; return ;; esac
     fi
     # Pro eMMC is an offset image, without an MBR in the vendor SPL prefix.
-    if [ "$(stat -c %s "$1")" -ge 512 ] &&
-       [ "$(od -An -tu1 -j $(( $(stat -c %s "$1") - 512 + 20 )) -N1 "$1" | tr -d ' \n')" = 3 ]; then
+    size=$(stat -c %s "$1")
+    tail=$((size - 512))
+    if [ "$tail" -ge 512 ] && [ "$(onekvm_read_hex "$1" "$tail" 16)" = 4f4e454b564d2d494d472d5349470000 ]; then
+        tail=$((tail - 512))
+    fi
+    if [ "$tail" -ge 0 ] &&
+       [ "$(onekvm_read_hex "$1" "$tail" 16)" = 4f4e454b564d2d494d472d4d45544100 ] &&
+       [ "$(od -An -tu1 -j $((tail + 20)) -N1 "$1" | tr -d ' \n')" = 3 ]; then
         echo emmc-image; return
     fi
-    if [ "$(stat -c %s "$1")" -gt $((291241984 + 1152)) ] &&
+    if [ "$size" -gt $((291241984 + 1152)) ] &&
        onekvm_root_image_bytes "$1" 291241984 >/dev/null 2>&1; then
         echo emmc-image; return
     fi
@@ -124,7 +120,12 @@ cleanup() {
     [ "$boot_mounted" = 0 ] || umount "$boot" || true
     [ "$img_mounted" = 0 ] || umount "$img_fat" || true
     [ "$bundle_mounted" = 0 ] || umount "$bundle_mount" || true
-    [ "$result" = 0 ] || progress_write '{"phase":"error","message":"firmware install failed"}'
+    [ -z "$private_stage" ] || rm -rf "$private_stage"
+    case "$result" in
+        0) ;;
+        3) progress_write '{"phase":"error","message":"image signature, integrity or target verification failed"}' ;;
+        *) progress_write '{"phase":"error","message":"firmware install failed"}' ;;
+    esac
     exit "$result"
 }
 # Bounded, sector-rounded copies. Never copy trailing partitions from an image.
@@ -202,16 +203,6 @@ install_boot() {
         ONEKVM_BOOT_DIR=$boot "$storage_backend" set-state "$target" good
     else
         # The signed bundle hook and normal RAUC share this hardware adapter.
-        if [ "$kind" != fwup ]; then
-            mkdir -p "$extract"
-            cp "$img_fat/Image-a" "$extract/pro-sd-Image"
-            cp "$img_fat/ax630c-a.dtb" "$extract/pro-sd.dtb"
-            cp "$img_fat/initramfs-a.uimg" "$extract/pro-sd-initramfs.uimg"
-            cp "$img_fat/build-id-$lower" "$extract/pro-sd-build-id"
-            for slot in a b; do cp "$img_fat/boot-$slot.scr" "$extract/pro-${storage_media#pro-}-boot-$slot.scr"; done
-            cp "$img_fat/recovery.zip" "$extract/onekvm-recovery.zip"
-            work=$extract
-        fi
         RAUC_SLOT_CLASS=rootfs RAUC_SLOT_NAME=$slot_name RAUC_BUNDLE_MOUNT_POINT=$work \
             ONEKVM_BOOT_DIR=$boot /usr/libexec/onekvm/pro-bundle-hook slot-post-install
     fi
@@ -260,9 +251,10 @@ install_fwup() {
     progress_write '{"phase":"write-boot"}'
     install_boot
 }
-install_image() {
+preflight_image() {
     progress_write '{"phase":"verify"}'
-    onekvm_validate_image_metadata "$bundle" "$storage_media"
+    raw_size=$("$publisher" verify "$bundle" "$storage_media" /etc/onekvm-recovery/image-publishers.pem) || exit 3
+    onekvm_validate_image_metadata "$bundle" "$storage_media" "$raw_size" || exit 3
     if [ "$kind" = emmc-image ]; then
         [ "$storage_media" = pro-emmc ] || { echo 'eMMC image on another medium' >&2; exit 1; }
         boot_lba=306688; boot_sectors=262144; root_lba=568832; root_sectors=1048576
@@ -278,14 +270,14 @@ install_image() {
         nanokvm)
             expected_boot_lba=1
             expected_root_lba=$(((expected_boot_lba + boot_sectors + 2047) / 2048 * 2048))
-            [ "$boot_sectors" -ge 32768 ] && [ "$boot_sectors" -le 262144 ]
+            [ "$boot_sectors" -ge 32768 ] && [ "$boot_sectors" -le 262144 ] || exit 3
             [ "$((boot_sectors % 2048))" -eq 0 ]
             [ "$boot_lba:$root_lba" = "$expected_boot_lba:$expected_root_lba" ]
             ;;
         pro-sd)
             expected_boot_lba=2048
             expected_root_lba=$(((expected_boot_lba + boot_sectors + 2047) / 2048 * 2048))
-            [ "$boot_sectors" -ge 32768 ] && [ "$boot_sectors" -le 262144 ]
+            [ "$boot_sectors" -ge 32768 ] && [ "$boot_sectors" -le 262144 ] || exit 3
             [ "$((boot_sectors % 2048))" -eq 0 ]
             [ "$boot_lba:$root_lba" = "$expected_boot_lba:$expected_root_lba" ]
             ;;
@@ -294,19 +286,33 @@ install_image() {
     esac
     root_offset=$((root_lba * 512))
     total=$(onekvm_root_image_bytes "$bundle" "$root_offset")
-    [ "$total" -ge 65536 ] && [ "$total" -le "$((root_sectors * 512))" ]
+    [ "$total" -ge 65536 ] && [ "$total" -le "$((root_sectors * 512))" ] || exit 3
+    rounded=$(((total + 511) / 512 * 512))
+    [ "$((root_offset + rounded))" -le "$((raw_size - 512))" ]
+    [ "$rounded" -le "$root_slot_bytes" ] &&
+        [ "$(blockdev --getsize64 "$root_device")" -ge "$rounded" ] || exit 3
     expected=$(/usr/sbin/onekvm-recovery-sha256 --skip "$root_offset" --bytes "$total" "$bundle")
     mount -t vfat -o "loop,ro,offset=$((boot_lba * 512)),sizelimit=$((boot_sectors * 512))" "$bundle" "$img_fat"
     img_mounted=1
     if [ "$storage_media" = nanokvm ]; then
         select_nanokvm_image_boot
-    elif [ "$storage_media" = pro-emmc ]; then
-        [ "$(cat "$img_fat/image-format")" = "$storage_media" ]
-        for name in Image-a ax630c-a.dtb initramfs-a.uimg boot-a.scr boot-b.scr build-id-a recovery.zip; do [ -s "$img_fat/$name" ]; done
     else
         [ "$(cat "$img_fat/image-format")" = "$storage_media" ]
-        for name in Image-a ax630c-a.dtb initramfs-a.uimg boot-a.scr boot-b.scr build-id-a recovery.zip; do [ -s "$img_fat/$name" ]; done
+        rm -rf "$extract"
+        mkdir "$extract"
+        for pair in "Image-a pro-sd-Image" "ax630c-a.dtb pro-sd.dtb" \
+            "initramfs-a.uimg pro-sd-initramfs.uimg" "build-id-$lower pro-sd-build-id" \
+            "boot-$lower.scr pro-${storage_media#pro-}-boot-$lower.scr" \
+            "recovery.zip onekvm-recovery.zip"; do
+            set -- $pair
+            [ -s "$img_fat/$1" ] || exit 3
+            ln -s "$img_fat/$1" "$extract/$2"
+        done
+        work=$extract
     fi
+}
+
+install_image() {
     mark_target_bad
     write_root_dd "$bundle" "$root_lba" "$root_device" "$total"
     verify_written
@@ -317,13 +323,41 @@ install_image() {
 [ "${ONEKVM_RECOVERY_LIBRARY_ONLY:-0}" != 1 ] || return 0
 bundle=${1:-}
 if [ "$bundle" = --detect ]; then onekvm_detect_bundle "${2:?file required}"; exit; fi
+publisher=/usr/sbin/onekvm-recovery-image
+case "$bundle" in
+    --locked|--staged) mode=$bundle; bundle=${2:-} ;;
+    *) mode= ;;
+esac
 [ -n "$bundle" ] && [ -s "$bundle" ] || { echo 'usage: onekvm-recovery-install-fwup FILE' >&2; exit 2; }
-kind=$(onekvm_detect_bundle "$bundle")
+[ -n "$mode" ] || exec "$publisher" install "$0" "$bundle"
+progress=${ONEKVM_RECOVERY_PROGRESS:-/run/onekvm-recovery-progress}
+fwroot=/run/onekvm-firmware
+extract=$fwroot/fw-extract
+img_fat=$fwroot/img-boot
+bundle_mount=$fwroot/verified/bundle
+boot=/run/onekvm-recovery-boot
+boot_mounted=0; img_mounted=0; bundle_mounted=0
+private_stage=
+trap cleanup EXIT
+trap 'exit 1' INT TERM
+if [ "$mode" = --locked ]; then
+    private_stage=$(mktemp -d "$fwroot/local.XXXXXX")
+    "$publisher" stage "$("$publisher" limit)" <"$bundle" >"$private_stage/image"
+    bundle=$private_stage/image
+else
+    case "$bundle" in "$fwroot"/upload.??????) ;; *) exit 2 ;; esac
+    [ -f "$bundle" ] && [ ! -L "$bundle" ] || exit 2
+fi
+kind=$(onekvm_detect_bundle "$bundle") || exit 3
 . /usr/lib/onekvm/storage-layout.sh
 onekvm_storage_links || { echo 'invalid boot medium' >&2; exit 1; }
 if [ "$storage_media" = nanokvm ]; then storage_backend=/usr/libexec/onekvm/nanokvm-bootchooser
 else storage_backend=/usr/libexec/onekvm/pro-sd-bootchooser; fi
 case "$storage_slot" in A) target=B; lower=b; root_device=$root_b; slot_name=rootfs.1 ;; B) target=A; lower=a; root_device=$root_a; slot_name=rootfs.0 ;; *) exit 1 ;; esac
+mkdir -p "$boot" "$img_fat"
+if [ "$kind" != fwup ]; then
+    preflight_image
+fi
 # Local disk writes and USB whole-disk writes must never overlap.
 gadget=/sys/kernel/config/usb_gadget/onekvm-recovery
 if [ -n "$(cat "$gadget/UDC" 2>/dev/null || true)" ]; then
@@ -332,15 +366,6 @@ if [ -n "$(cat "$gadget/UDC" 2>/dev/null || true)" ]; then
 fi
 # reset-user may have mounted userdata earlier in this recovery session.
 if grep -q ' /run/onekvm-recovery-data ' /proc/mounts; then umount /run/onekvm-recovery-data; fi
-progress=${ONEKVM_RECOVERY_PROGRESS:-/run/onekvm-recovery-progress}
-fwroot=/run/onekvm-firmware
-extract=$fwroot/fw-extract
-img_fat=$fwroot/img-boot
-bundle_mount=$fwroot/verified/bundle
-boot=/run/onekvm-recovery-boot
-boot_mounted=0; img_mounted=0; bundle_mounted=0
-mkdir -p "$boot" "$img_fat"
-trap cleanup EXIT
 if [ "$kind" = fwup ]; then install_fwup; else install_image; fi
 progress_write '{"phase":"done"}'
 echo "installed firmware to slot $target"

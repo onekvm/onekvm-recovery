@@ -14,7 +14,7 @@
 #include <unistd.h>
 
 #include "recovery-display.h"
-#include "recovery-sha256.h"
+#include "recovery-image.h"
 #include "recovery-network.h"
 
 #ifdef HAVE_OPENSSL
@@ -30,7 +30,6 @@
 #define DEFAULT_CERT "/etc/onekvm-recovery/cert.pem"
 #define DEFAULT_KEY "/etc/onekvm-recovery/key.pem"
 #define DEFAULT_CONFIG "/run/onekvm-recovery-config"
-#define DEFAULT_FIRMWARE "/run/onekvm-firmware/recovery-update.fwup"
 #define INSTALL_FWUP "/usr/sbin/onekvm-recovery-install-fwup"
 #define PREPARE_DATA "/usr/sbin/onekvm-recovery-prepare-data"
 #define ERASE_USERDATA "/usr/sbin/onekvm-recovery-erase-userdata"
@@ -43,7 +42,6 @@ static const char *cert_path = DEFAULT_CERT;
 static const char *key_path = DEFAULT_KEY;
 #endif
 static const char *config_path = DEFAULT_CONFIG;
-static const char *firmware_path = DEFAULT_FIRMWARE;
 static const char *progress_path = DEFAULT_PROGRESS;
 
 struct conn {
@@ -380,19 +378,14 @@ static void write_progress(const char *json)
 		unlink(tmp);
 }
 
-static void write_progress_upload(long received, long total, const char *sha256)
+static void write_progress_upload(long received, long total)
 {
 	char json[256];
 	int n;
 
-	if (sha256 && sha256[0])
-		n = snprintf(json, sizeof(json),
-			     "{\"phase\":\"upload\",\"received\":%ld,\"total\":%ld,\"sha256\":\"%s\"}\n",
-			     received, total, sha256);
-	else
-		n = snprintf(json, sizeof(json),
-			     "{\"phase\":\"upload\",\"received\":%ld,\"total\":%ld}\n",
-			     received, total);
+	n = snprintf(json, sizeof(json),
+		     "{\"phase\":\"upload\",\"received\":%ld,\"total\":%ld}\n",
+		     received, total);
 	if (n < 0 || n >= (int)sizeof(json))
 		return;
 	write_progress(json);
@@ -409,7 +402,7 @@ static void write_progress_error(const char *message)
 	write_progress(json);
 }
 
-static int spawn_command(char *const argv[])
+static int command_status(char *const argv[])
 {
 	pid_t child;
 	int status;
@@ -429,7 +422,12 @@ static int spawn_command(char *const argv[])
 		if (errno != EINTR)
 			return -1;
 	}
-	return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
+	return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+static int spawn_command(char *const argv[])
+{
+	return command_status(argv) == 0 ? 0 : -1;
 }
 
 static int prepare_storage(void)
@@ -585,13 +583,36 @@ static void drain_body(struct conn *conn, long remaining)
 	}
 }
 
+struct firmware_upload {
+	struct conn *conn;
+	long length, received, last_report;
+};
+
+static ssize_t read_firmware(void *context, void *buffer, size_t size)
+{
+	struct firmware_upload *upload = context;
+	long remaining = upload->length - upload->received;
+	if (!remaining)
+		return 0;
+	ssize_t got = conn_read(upload->conn, buffer, remaining < (long)size ? (size_t)remaining : size);
+	if (got <= 0) {
+		errno = EIO;
+		return -1;
+	}
+	upload->received += got;
+	if (upload->received - upload->last_report >= PROGRESS_STEP || upload->received == upload->length) {
+		write_progress_upload(upload->received, upload->length);
+		upload->last_report = upload->received;
+	}
+	return got;
+}
+
 static void handle_firmware(struct conn *conn, long length)
 {
-	int out;
-	long remaining = length;
+	char path[] = RECOVERY_FIRMWARE_DIR "/upload.XXXXXX";
+	char *install_argv[] = { INSTALL_FWUP, "--staged", path, NULL };
+	struct firmware_upload upload = { .conn = conn, .length = length };
 	long limit;
-	char buffer[16384];
-	char *install_argv[] = { INSTALL_FWUP, (char *)firmware_path, NULL };
 
 	if (!recovery_firmware_supported()) {
 		drain_body(conn, length > 0 ? length : 0);
@@ -606,73 +627,40 @@ static void handle_firmware(struct conn *conn, long length)
 		send_text(conn, 400, "Bad Request", "firmware is missing or too large for tmpfs\n");
 		return;
 	}
-	write_progress_upload(0, length, NULL);
-	if (mkdir("/run/onekvm-firmware", 0750) < 0 && errno != EEXIST) {
-		drain_body(conn, remaining);
-		write_progress_error("cannot create firmware tmpfs");
-		send_text(conn, 500, "Internal Server Error", "cannot create firmware tmpfs\n");
-		return;
-	}
-	out = open(firmware_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	write_progress_upload(0, length);
+	int out = mkstemp(path);
 	if (out < 0) {
-		drain_body(conn, remaining);
 		write_progress_error("cannot create firmware file");
 		send_text(conn, 500, "Internal Server Error", "cannot create firmware file\n");
 		return;
 	}
-	{
-		struct recovery_sha256 hash;
-		uint8_t digest[32];
-		char hex[65];
-		long received = 0;
-		long last_report = 0;
-
-		recovery_sha256_init(&hash);
-		while (remaining > 0) {
-			ssize_t got = conn_read(conn, buffer, remaining > (long)sizeof(buffer) ? sizeof(buffer) : (size_t)remaining);
-			if (got <= 0) {
-				close(out);
-				unlink(firmware_path);
-				write_progress_error("firmware upload truncated");
-				send_text(conn, 400, "Bad Request", "firmware upload truncated\n");
-				return;
-			}
-			if (write_all_fd(out, buffer, (size_t)got) < 0) {
-				int err = errno;
-
-				close(out);
-				unlink(firmware_path);
-				if (err == ENOSPC) {
-					write_progress_error("firmware is missing or too large for tmpfs");
-					send_text(conn, 400, "Bad Request", "firmware is missing or too large for tmpfs\n");
-				} else {
-					write_progress_error("cannot write firmware");
-					send_text(conn, 500, "Internal Server Error", "cannot write firmware\n");
-				}
-				return;
-			}
-			recovery_sha256_update(&hash, buffer, (size_t)got);
-			remaining -= got;
-			received += got;
-			if (received - last_report >= PROGRESS_STEP || remaining == 0) {
-				write_progress_upload(received, length, NULL);
-				last_report = received;
-			}
-		}
-		recovery_sha256_final(&hash, digest);
-		recovery_sha256_hex(digest, hex);
-		write_progress_upload(length, length, hex);
+	int staged = recovery_image_stage(read_firmware, &upload, out, (size_t)limit);
+	int stage_error = errno;
+	if (close(out) < 0 && staged == 0) {
+		staged = -1;
+		stage_error = errno;
 	}
-	fsync(out);
-	close(out);
-	write_progress("{\"phase\":\"extract\"}\n");
-	if (spawn_command(install_argv) < 0) {
-		unlink(firmware_path);
+	if (staged < 0) {
+		unlink(path);
+		const char *message = stage_error == EFBIG || stage_error == ENOSPC ?
+			"decoded firmware exceeds available Recovery space" : "invalid or incomplete firmware upload";
+		write_progress_error(message);
+		send_text(conn, 400, "Bad Request", message);
+		return;
+	}
+	write_progress("{\"phase\":\"verify\"}\n");
+	int status = command_status(install_argv);
+	unlink(path);
+	if (status == 3) {
+		write_progress_error("image signature, integrity or target verification failed");
+		send_text(conn, 400, "Bad Request", "image signature, integrity or target verification failed\n");
+		return;
+	}
+	if (status != 0) {
 		write_progress_error("firmware install failed");
 		send_text(conn, 500, "Internal Server Error", "firmware install failed\n");
 		return;
 	}
-	unlink(firmware_path);
 	write_progress("{\"phase\":\"done\"}\n");
 	send_text(conn, 200, "OK", "firmware installed\n");
 }
@@ -741,6 +729,13 @@ static void handle_request(struct conn *conn)
 			rmdir(RECOVERY_NETWORK_LOCK); _exit(1);
 		}
 		send_text(conn, 202, "Accepted", "applying network configuration for this Recovery session\n");
+		return;
+	}
+	/* Each request runs in its own process, which keeps the lock until exit. */
+	if ((!strcmp(path, "/firmware") || !strcmp(path, "/reset-user") ||
+	     !strcmp(path, "/factory-reset") || !strcmp(path, "/reboot")) &&
+	    recovery_firmware_lock() < 0) {
+		send_text(conn, 409, "Conflict", "another Recovery operation is in progress\n");
 		return;
 	}
 	if (strcmp(path, "/reboot") == 0) {

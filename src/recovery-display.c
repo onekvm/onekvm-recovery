@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "recovery-display.h"
+#include "recovery-image.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -15,7 +16,6 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/ioctl.h>
-#include <sys/statvfs.h>
 #include <unistd.h>
 #include <time.h>
 
@@ -230,44 +230,6 @@ int recovery_collect_ipv4(struct recovery_addrs *addrs)
 	}
 	freeifaddrs(list);
 	return 0;
-}
-
-#define RECOVERY_FIRMWARE_DIR "/run/onekvm-firmware"
-#define RECOVERY_FIRMWARE_RESERVE (16LL * 1024 * 1024)
-
-static long meminfo_available(void)
-{
-	FILE *file;
-	char line[128];
-	long kib = 0;
-
-	file = fopen("/proc/meminfo", "r");
-	if (!file)
-		return 0;
-	while (fgets(line, sizeof(line), file)) {
-		if (sscanf(line, "MemAvailable: %ld kB", &kib) == 1)
-			break;
-		kib = 0;
-	}
-	fclose(file);
-	if (kib <= 0)
-		return 0;
-	return kib * 1024L;
-}
-
-long recovery_firmware_limit(void)
-{
-	struct statvfs vfs;
-	long long available = 0;
-
-	if (statvfs(RECOVERY_FIRMWARE_DIR, &vfs) == 0 && vfs.f_frsize > 0 && vfs.f_blocks > 0)
-		available = (long long)vfs.f_bavail * (long long)vfs.f_frsize;
-	if (available <= 0)
-		available = meminfo_available();
-	if (available <= RECOVERY_FIRMWARE_RESERVE)
-		return 0;
-	available -= RECOVERY_FIRMWARE_RESERVE;
-	return (long)available;
 }
 
 int recovery_firmware_supported(void)
