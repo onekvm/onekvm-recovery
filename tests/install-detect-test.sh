@@ -27,30 +27,60 @@ kind=$("$install" --detect "$work/installer.img")
     exit 1
 }
 
-python3 - "$work/metadata.img" <<'PY'
+# PicoKVM SD image: its own disk ID.
+python3 - "$work/picokvm.img" <<'PY'
+import sys
+data = bytearray(512)
+data[440:444] = bytes.fromhex("4b504b4f")
+data[510:512] = b"\x55\xaa"
+open(sys.argv[1], "wb").write(data)
+PY
+kind=$("$install" --detect "$work/picokvm.img")
+[ "$kind" = image ] || {
+    echo "expected PicoKVM image, got $kind" >&2
+    exit 1
+}
+
+# metadata.img: Pro eMMC (profile 3, media 2); picokvm-meta.img: PicoKVM SD
+# (profile 5, media 1).
+python3 - "$work" <<'PY'
 import hashlib
 import struct
 import sys
 
-path = sys.argv[1]
-payload = b'payload for trailer verification' * 32
-metadata = bytearray(480)
-metadata[:16] = b'ONEKVM-IMG-META\0'
-struct.pack_into('<HHBBHQHH', metadata, 16, 1, 480, 3, 2, 0,
-                 len(payload), 96, 0)
-metadata[36:68] = hashlib.sha256(payload).digest()
-metadata[68:68 + len('test-build')] = b'test-build'
-machine = b'onekvm-nanokvm-pro'
-struct.pack_into('<HH', metadata, 164, len(machine), 0)
-metadata[168:168 + len(machine)] = machine
-body = payload + metadata
-open(path, 'wb').write(body + hashlib.sha256(body).digest())
+def write(path, profile, media, machine):
+    payload = b'payload for trailer verification' * 32
+    metadata = bytearray(480)
+    metadata[:16] = b'ONEKVM-IMG-META\0'
+    struct.pack_into('<HHBBHQHH', metadata, 16, 1, 480, profile, media, 0,
+                     len(payload), 96, 0)
+    metadata[36:68] = hashlib.sha256(payload).digest()
+    metadata[68:68 + len('test-build')] = b'test-build'
+    struct.pack_into('<HH', metadata, 164, len(machine), 0)
+    metadata[168:168 + len(machine)] = machine
+    body = payload + metadata
+    open(path, 'wb').write(body + hashlib.sha256(body).digest())
+
+write(sys.argv[1] + '/metadata.img', 3, 2, b'onekvm-nanokvm-pro')
+write(sys.argv[1] + '/picokvm-meta.img', 5, 1, b'onekvm-picokvm')
 PY
 ONEKVM_RECOVERY_LIBRARY_ONLY=1 . "$install"
 size=$(stat -c %s "$work/metadata.img")
 onekvm_validate_image_metadata "$work/metadata.img" pro-emmc "$size"
 if onekvm_validate_image_metadata "$work/metadata.img" pro-sd "$size" 2>/dev/null; then
     echo "metadata accepted for wrong storage" >&2
+    exit 1
+fi
+size=$(stat -c %s "$work/picokvm-meta.img")
+onekvm_validate_image_metadata "$work/picokvm-meta.img" picokvm-sd "$size"
+for media in pro-sd nanokvm; do
+    if onekvm_validate_image_metadata "$work/picokvm-meta.img" "$media" "$size" 2>/dev/null; then
+        echo "PicoKVM metadata accepted for $media" >&2
+        exit 1
+    fi
+done
+if onekvm_validate_image_metadata "$work/metadata.img" picokvm-sd "$(stat -c %s "$work/metadata.img")" 2>/dev/null; then
+    echo "Pro metadata accepted for PicoKVM" >&2
     exit 1
 fi
 if "$root/onekvm-recovery-image" verify "$work/metadata.img" pro-emmc /dev/null 2>/dev/null; then
