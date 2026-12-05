@@ -61,6 +61,7 @@ test: all command-wait-test test-pro-display
 	sh tests/boot-retry-test.sh
 	sh tests/fat-failure-test.sh
 	sh tests/boot-fat-mount-test.sh
+	sh tests/clear-marker-test.sh
 	sh tests/board-hook-test.sh
 	sh tests/board-addresses-test.sh
 	sh tests/erase-userdata-test.sh
