@@ -57,6 +57,30 @@ if "$root/onekvm-recovery-image" verify "$work/metadata.img" pro-emmc /dev/null 
     echo "unsigned image accepted" >&2; exit 1
 fi
 
+# NanoKVM Go SD images carry profile 4 of the shared image builder.
+python3 - "$work/go.img" <<'PY'
+import hashlib
+import struct
+import sys
+
+payload = b'go payload' * 64
+metadata = bytearray(480)
+metadata[:16] = b'ONEKVM-IMG-META\0'
+struct.pack_into('<HHBBHQHH', metadata, 16, 1, 480, 4, 1, 0, len(payload), 96, 0)
+metadata[36:68] = hashlib.sha256(payload).digest()
+machine = b'onekvm-nanokvm-go'
+struct.pack_into('<HH', metadata, 164, len(machine), 0)
+metadata[168:168 + len(machine)] = machine
+body = payload + metadata
+open(sys.argv[1], 'wb').write(body + hashlib.sha256(body).digest())
+PY
+size=$(stat -c %s "$work/go.img")
+onekvm_validate_image_metadata "$work/go.img" go-sd "$size"
+if onekvm_validate_image_metadata "$work/go.img" pro-sd "$size" 2>/dev/null; then
+    echo "NanoKVM Go metadata accepted for NanoKVM Pro SD" >&2
+    exit 1
+fi
+
 printf 'nope' >"$work/junk"
 if "$install" --detect "$work/junk" >/dev/null 2>&1; then
     echo "junk file was accepted" >&2
