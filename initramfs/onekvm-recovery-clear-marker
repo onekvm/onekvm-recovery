@@ -7,8 +7,22 @@ case "${1:-}" in
     *) echo 'usage: onekvm-recovery-clear-marker [--boot-retry]' >&2; exit 2 ;;
 esac
 
+[ -r /usr/lib/onekvm/storage-layout.sh ] || {
+    echo 'OneKVM: storage layout library missing' >&2
+    exit 1
+}
 . /usr/lib/onekvm/storage-layout.sh
-onekvm_storage_select && onekvm_storage_validate || { echo "invalid boot medium" >&2; exit 1; }
+onekvm_storage_select || { echo "invalid boot medium" >&2; exit 1; }
+if ! onekvm_storage_validate; then
+    # A boot-prefix image (NanoKVM Go, PicoKVM) just written from Recovery
+    # has only its boot partition and root A until its first boot completes
+    # the layout. Its boot partition is already in place.
+    p1=${ONEKVM_STORAGE_SYSFS:-/sys/class/block}/${disk_name}p1
+    [ -n "${storage_disk_id:-}" ] &&
+        [ "$(hexdump -v -s 440 -n 4 -e '1/1 "%02x"' "$disk" 2>/dev/null)" = "$storage_disk_id" ] &&
+        [ "$(cat "$p1/start" 2>/dev/null):$(cat "$p1/size" 2>/dev/null)" = "$loader_start:$loader_size" ] ||
+        { echo "invalid boot medium" >&2; exit 1; }
+fi
 
 # USB MSC exports the whole card. Release it before touching the boot FAT.
 gadget=/sys/kernel/config/usb_gadget/onekvm-recovery

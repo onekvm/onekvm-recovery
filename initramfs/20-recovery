@@ -553,7 +553,11 @@ recovery_usb_console() {
 }
 
 recovery_run() {
-    . /usr/lib/onekvm/storage-layout.sh
+    if [ ! -r /usr/lib/onekvm/storage-layout.sh ]; then
+        info "OneKVM: storage layout library missing; skipping Recovery"
+        return 0
+    fi
+    . /usr/lib/onekvm/storage-layout.sh || recovery_die "cannot load the storage layout library"
     onekvm_storage_links || recovery_die "cannot identify and validate boot medium"
     recovery_read_nextboot_mode
 

@@ -65,6 +65,8 @@ onekvm_validate_image_metadata() {
         nanokvm) expected_profile=1; expected_media_id=1; machine=onekvm-nanokvm ;;
         pro-sd) expected_profile=2; expected_media_id=1; machine=onekvm-nanokvm-pro ;;
         pro-emmc) expected_profile=3; expected_media_id=2; machine=onekvm-nanokvm-pro ;;
+        go-sd) expected_profile=4; expected_media_id=1; machine=onekvm-nanokvm-go ;;
+        picokvm-sd) expected_profile=5; expected_media_id=1; machine=onekvm-picokvm ;;
         *) echo 'unknown target storage media' >&2; return 1 ;;
     esac
     [ "$(od -An -tu1 -j $((trailer + 20)) -N1 "$image" | tr -d ' \n')" = \
@@ -90,7 +92,7 @@ onekvm_detect_bundle() {
     sig=$(od -An -tx1 -j510 -N2 "$1" | tr -d ' \n')
     id=$(od -An -tx1 -j440 -N4 "$1" | tr -d ' \n')
     if [ "$sig" = 55aa ]; then
-        case "$id" in 4d564b4f|50564b4f) echo image; return ;; esac
+        case "$id" in 4d564b4f|50564b4f|4b504b4f) echo image; return ;; esac
     fi
     # Pro eMMC is an offset image, without an MBR in the vendor SPL prefix.
     size=$(stat -c %s "$1")
@@ -204,7 +206,7 @@ install_boot() {
     else
         # The signed bundle hook and normal RAUC share this hardware adapter.
         RAUC_SLOT_CLASS=rootfs RAUC_SLOT_NAME=$slot_name RAUC_BUNDLE_MOUNT_POINT=$work \
-            ONEKVM_BOOT_DIR=$boot /usr/libexec/onekvm/pro-bundle-hook slot-post-install
+            ONEKVM_BOOT_DIR=$boot "$bundle_hook" slot-post-install
     fi
     ONEKVM_BOOT_DIR=$boot "$storage_backend" set-primary "$target"
     rm -f "$boot/boot_retry_time.txt"
@@ -260,7 +262,7 @@ preflight_image() {
         boot_lba=306688; boot_sectors=262144; root_lba=568832; root_sectors=1048576
     else
         id=$(od -An -tx1 -j440 -N4 "$bundle" | tr -d ' \n')
-        case "$storage_media:$id" in nanokvm:4d564b4f|pro-sd:50564b4f) ;; *) echo 'image targets another medium' >&2; exit 1 ;; esac
+        case "$storage_media:$id" in nanokvm:4d564b4f|pro-sd:50564b4f|picokvm-sd:4b504b4f) ;; *) echo 'image targets another medium' >&2; exit 1 ;; esac
         boot_lba=$(onekvm_read_le32 "$bundle" 454)
         boot_sectors=$(onekvm_read_le32 "$bundle" 458)
         root_lba=$(onekvm_read_le32 "$bundle" 470)
@@ -282,6 +284,9 @@ preflight_image() {
             [ "$boot_lba:$root_lba" = "$expected_boot_lba:$expected_root_lba" ]
             ;;
         pro-emmc) [ "$boot_lba:$boot_sectors:$root_lba" = 306688:262144:568832 ] ;;
+        # Boot partition and root A at their installed offsets; p2 holds only
+        # the root image.
+        picokvm-sd) [ "$boot_lba:$boot_sectors:$root_lba" = 32768:262144:294912 ] ;;
         *) exit 1 ;;
     esac
     root_offset=$((root_lba * 512))
@@ -296,6 +301,18 @@ preflight_image() {
     img_mounted=1
     if [ "$storage_media" = nanokvm ]; then
         select_nanokvm_image_boot
+    elif [ "$storage_media" = picokvm-sd ]; then
+        # The bundle hook reads the slot FIT and build ID by their bundle names.
+        [ "$(cat "$img_fat/image-format")" = "$storage_media" ]
+        rm -rf "$extract"
+        mkdir "$extract"
+        for pair in "boot-a.itb onekvm-picokvm-boot-onekvm-picokvm.img" \
+            "build-id onekvm-picokvm-build-id"; do
+            set -- $pair
+            [ -s "$img_fat/$1" ] || exit 3
+            ln -s "$img_fat/$1" "$extract/$2"
+        done
+        work=$extract
     else
         [ "$(cat "$img_fat/image-format")" = "$storage_media" ]
         rm -rf "$extract"
@@ -349,10 +366,22 @@ else
     [ -f "$bundle" ] && [ ! -L "$bundle" ] || exit 2
 fi
 kind=$(onekvm_detect_bundle "$bundle") || exit 3
+[ -r /usr/lib/onekvm/storage-layout.sh ] || {
+    echo 'OneKVM: storage layout library missing' >&2
+    exit 1
+}
 . /usr/lib/onekvm/storage-layout.sh
 onekvm_storage_links || { echo 'invalid boot medium' >&2; exit 1; }
-if [ "$storage_media" = nanokvm ]; then storage_backend=/usr/libexec/onekvm/nanokvm-bootchooser
-else storage_backend=/usr/libexec/onekvm/pro-sd-bootchooser; fi
+case "$storage_media" in
+    nanokvm) storage_backend=/usr/libexec/onekvm/nanokvm-bootchooser; bundle_hook= ;;
+    picokvm-sd)
+        storage_backend=/usr/libexec/onekvm/picokvm-bootchooser
+        bundle_hook=/usr/libexec/onekvm/picokvm-bundle-hook ;;
+    pro-sd|pro-emmc)
+        storage_backend=/usr/libexec/onekvm/pro-sd-bootchooser
+        bundle_hook=/usr/libexec/onekvm/pro-bundle-hook ;;
+    *) echo 'firmware install is not supported on this device' >&2; exit 1 ;;
+esac
 case "$storage_slot" in A) target=B; lower=b; root_device=$root_b; slot_name=rootfs.1 ;; B) target=A; lower=a; root_device=$root_a; slot_name=rootfs.0 ;; *) exit 1 ;; esac
 mkdir -p "$boot" "$img_fat"
 if [ "$kind" != fwup ]; then
