@@ -49,6 +49,12 @@ recovery_start_gadget() { :; }
 recovery_console() { echo recovery >>"$work/trace"; }
 loader=/dev/unused
 
+# A missing layout must leave the framework shell alive without touching storage.
+mv "$work/storage.sh" "$work/storage.saved"
+recovery_run
+[ ! -e "$work/trace" ]
+mv "$work/storage.saved" "$work/storage.sh"
+
 # The default hook does nothing; a board's replacement runs before the payload.
 requested=; explicit=button
 recovery_run

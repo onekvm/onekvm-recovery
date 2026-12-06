@@ -1,5 +1,9 @@
 #!/bin/sh
 set -eu
+[ -r /usr/lib/onekvm/storage-layout.sh ] || {
+    echo 'OneKVM: storage layout library missing' >&2
+    exit 1
+}
 . /usr/lib/onekvm/storage-layout.sh
 onekvm_storage_select && onekvm_storage_validate || { echo "invalid boot medium" >&2; exit 1; }
 

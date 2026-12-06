@@ -366,6 +366,10 @@ else
     [ -f "$bundle" ] && [ ! -L "$bundle" ] || exit 2
 fi
 kind=$(onekvm_detect_bundle "$bundle") || exit 3
+[ -r /usr/lib/onekvm/storage-layout.sh ] || {
+    echo 'OneKVM: storage layout library missing' >&2
+    exit 1
+}
 . /usr/lib/onekvm/storage-layout.sh
 onekvm_storage_links || { echo 'invalid boot medium' >&2; exit 1; }
 case "$storage_media" in
