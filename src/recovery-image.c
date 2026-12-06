@@ -52,15 +52,30 @@ long recovery_firmware_limit(void)
 	return available > 0 ? (long)available : 0;
 }
 
-static int write_chunk(int fd, const unsigned char *data, size_t size, size_t *remaining)
+struct staging_output {
+	int fd;
+	size_t remaining;
+	size_t logical_remaining;
+	int sparse;
+};
+
+static int write_chunk(struct staging_output *out, const unsigned char *data, size_t size)
 {
-	if (size > *remaining) {
+	static const unsigned char zero[32768];
+	if (size > out->logical_remaining) {
 		errno = EFBIG;
 		return -1;
 	}
-	*remaining -= size;
+	out->logical_remaining -= size;
+	if (out->sparse && size && size <= sizeof(zero) && !memcmp(data, zero, size))
+		return lseek(out->fd, size, SEEK_CUR) < 0 ? -1 : 0;
+	if (size > out->remaining) {
+		errno = EFBIG;
+		return -1;
+	}
+	out->remaining -= size;
 	while (size) {
-		ssize_t written = write(fd, data, size);
+		ssize_t written = write(out->fd, data, size);
 		if (written < 0 && errno == EINTR)
 			continue;
 		if (written <= 0)
@@ -71,7 +86,7 @@ static int write_chunk(int fd, const unsigned char *data, size_t size, size_t *r
 	return 0;
 }
 
-int recovery_image_stage(recovery_image_reader read_input, void *context, int out, size_t limit)
+static int stage_image(recovery_image_reader read_input, void *context, struct staging_output *out)
 {
 	static const unsigned char xz_magic[] = { 0xfd, '7', 'z', 'X', 'Z', 0 };
 	unsigned char input[32768], output[32768];
@@ -102,7 +117,7 @@ int recovery_image_stage(recovery_image_reader read_input, void *context, int ou
 	count = (ssize_t)initial;
 	do {
 		if (!gzip && !xz) {
-			if (write_chunk(out, input, (size_t)count, &limit) < 0)
+			if (write_chunk(out, input, (size_t)count) < 0)
 				goto out;
 			if (!count) {
 				result = 0;
@@ -137,7 +152,7 @@ int recovery_image_stage(recovery_image_reader read_input, void *context, int ou
 					errno = EBADMSG;
 					goto out;
 				}
-				if (write_chunk(out, output, sizeof(output) - available, &limit) < 0)
+			if (write_chunk(out, output, sizeof(output) - available) < 0)
 					goto out;
 				if (done) {
 					if (left || (count && read_input(context, input, 1) != 0)) {
@@ -158,7 +173,18 @@ out:
 		inflateEnd(&z);
 	if (xz)
 		lzma_end(&lz);
+	if (result == 0 && out->sparse) {
+		off_t length = lseek(out->fd, 0, SEEK_CUR);
+		if (length < 0 || ftruncate(out->fd, length) < 0)
+			return -1;
+	}
 	return result;
+}
+
+int recovery_image_stage(recovery_image_reader read_input, void *context, int out, size_t limit)
+{
+	struct staging_output output = { .fd = out, .remaining = limit, .logical_remaining = limit };
+	return stage_image(read_input, context, &output);
 }
 
 #ifdef RECOVERY_IMAGE_MAIN
@@ -278,12 +304,25 @@ int main(int argc, char **argv)
 		close(fd);
 		return result;
 	}
-	if (argc == 3 && !strcmp(argv[1], "stage")) {
+	if ((argc == 3 || argc == 4) && !strcmp(argv[1], "stage")) {
 		char *end;
 		unsigned long long limit = strtoull(argv[2], &end, 10);
 		if (*end || !limit || limit > SIZE_MAX)
 			return 2;
-		if (recovery_image_stage(read_stdin, NULL, STDOUT_FILENO, (size_t)limit) == 0)
+		struct staging_output output = { .fd = STDOUT_FILENO, .remaining = limit,
+			.logical_remaining = limit };
+		if (argc == 4) {
+			struct stat st;
+			unsigned long long logical_limit = strtoull(argv[3], &end, 10);
+			/* Only a private, empty regular file may be filled with holes. */
+			if (*end || !logical_limit || logical_limit > SIZE_MAX ||
+			    fstat(output.fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_size ||
+			    lseek(output.fd, 0, SEEK_CUR) != 0)
+				return 2;
+			output.sparse = 1;
+			output.logical_remaining = logical_limit;
+		}
+		if (stage_image(read_stdin, NULL, &output) == 0)
 			return 0;
 		perror("stage image");
 		return 1;
@@ -292,7 +331,7 @@ int main(int argc, char **argv)
 		printf("%ld\n", recovery_firmware_limit());
 		return 0;
 	}
-	fprintf(stderr, "Usage: onekvm-recovery-image verify FILE PROFILE TRUST | stage MAX_BYTES\n");
+	fprintf(stderr, "Usage: onekvm-recovery-image verify FILE PROFILE TRUST | stage MAX_BYTES [MAX_LOGICAL_BYTES]\n");
 	return 2;
 }
 #endif

@@ -21,7 +21,7 @@ onekvm_read_le64() {
         + $7 * 281474976710656 + $8 * 72057594037927936 ))
 }
 onekvm_read_hex() {
-    od -An -tx1 -j "$2" -N"$3" "$1" | tr -d ' \n'
+    od -An -tx1 -j "$2" -N"$3" "$1" 2>/dev/null | tr -d ' \n'
 }
 # Bytes used by the SquashFS or EROFS root image at OFFSET of FILE; images stay
 # below 4 GiB. SquashFS: bytes_used (le64 at +40). EROFS: blocks_lo (le32 at
@@ -86,14 +86,20 @@ onekvm_validate_image_metadata() {
         echo 'image metadata payload length is invalid' >&2; return 1;
     }
 }
+onekvm_mbr_media() {
+    [ "$(onekvm_read_hex "$1" 510 2)" = 55aa ] || return 1
+    case "$(onekvm_read_hex "$1" 440 4)" in
+        4d564b4f) echo nanokvm ;;
+        50564b4f) echo pro-sd ;;
+        47564b4f) echo go-sd ;;
+        4b504b4f) echo picokvm-sd ;;
+        *) return 1 ;;
+    esac
+}
 onekvm_detect_bundle() {
     magic=$(od -An -tx1 -N4 "$1" | tr -d ' \n')
     if [ "$magic" = 68737173 ]; then echo fwup; return; fi
-    sig=$(od -An -tx1 -j510 -N2 "$1" | tr -d ' \n')
-    id=$(od -An -tx1 -j440 -N4 "$1" | tr -d ' \n')
-    if [ "$sig" = 55aa ]; then
-        case "$id" in 4d564b4f|50564b4f|4b504b4f) echo image; return ;; esac
-    fi
+    if onekvm_mbr_media "$1" >/dev/null; then echo image; return; fi
     # Pro eMMC is an offset image, without an MBR in the vendor SPL prefix.
     size=$(stat -c %s "$1")
     tail=$((size - 512))
@@ -105,10 +111,14 @@ onekvm_detect_bundle() {
        [ "$(od -An -tu1 -j $((tail + 20)) -N1 "$1" | tr -d ' \n')" = 3 ]; then
         echo emmc-image; return
     fi
-    if [ "$size" -gt $((291241984 + 1152)) ] &&
-       onekvm_root_image_bytes "$1" 291241984 >/dev/null 2>&1; then
-        echo emmc-image; return
-    fi
+    # Current and earlier Pro eMMC root A offsets (20 MiB and 149.75 MiB
+    # boot partitions, respectively). Release images carry the trailer above.
+    for offset in $((303104 * 512)) $((568832 * 512)); do
+        if [ "$size" -gt "$((offset + 1152))" ] &&
+           onekvm_root_image_bytes "$1" "$offset" >/dev/null 2>&1; then
+            echo emmc-image; return
+        fi
+    done
     echo 'firmware is not a supported OneKVM bundle or image' >&2
     return 1
 }
@@ -203,6 +213,13 @@ install_boot() {
         copy_boot_file "$build" "build-id-$lower"
         copy_boot_file "$recovery" recovery.zip
         ONEKVM_BOOT_DIR=$boot "$storage_backend" set-state "$target" good
+    elif [ "$storage_media" = go-sd ]; then
+        copy_boot_file "$fit" "boot-$lower.itb"
+        # The installed FIT supersedes legacy capsules. A first-boot clone
+        # must not overwrite a repaired slot B with slot A.
+        rm -f "$boot/kernel-$lower.img" "$boot/dtb-$lower.img"
+        [ "$target" != B ] || rm -f "$boot/onekvm/install-b"
+        sync
     else
         # The signed bundle hook and normal RAUC share this hardware adapter.
         RAUC_SLOT_CLASS=rootfs RAUC_SLOT_NAME=$slot_name RAUC_BUNDLE_MOUNT_POINT=$work \
@@ -246,6 +263,11 @@ install_fwup() {
         [ "$payload" = "$rootfs" ] && continue
         [ -f "$payload" ] && /usr/sbin/onekvm-recovery-sha256 "$payload" >/dev/null
     done
+    if [ "$storage_media" = go-sd ]; then
+        fit=$work/onekvm-go-boot/boot.itb
+        [ -s "$fit" ] || exit 3
+        /usr/sbin/onekvm-recovery-sha256 "$fit" >/dev/null
+    fi
     progress_write '{"phase":"write-rootfs"}'
     mark_target_bad
     write_root_dd "$rootfs" 0 "$root_device" "$total"
@@ -255,14 +277,18 @@ install_fwup() {
 }
 preflight_image() {
     progress_write '{"phase":"verify"}'
-    raw_size=$("$publisher" verify "$bundle" "$storage_media" /etc/onekvm-recovery/image-publishers.pem) || exit 3
+    publisher_profile=$storage_media
+    [ "$storage_media" != go-sd ] || publisher_profile=nanokvm-go-sd
+    raw_size=$("$publisher" verify "$bundle" "$publisher_profile" /etc/onekvm-recovery/image-publishers.pem) || exit 3
     onekvm_validate_image_metadata "$bundle" "$storage_media" "$raw_size" || exit 3
     if [ "$kind" = emmc-image ]; then
         [ "$storage_media" = pro-emmc ] || { echo 'eMMC image on another medium' >&2; exit 1; }
-        boot_lba=306688; boot_sectors=262144; root_lba=568832; root_sectors=1048576
+        boot_lba=$loader_start; boot_sectors=$loader_size
+        root_lba=$root_a_start; root_sectors=$root_slot_size
     else
-        id=$(od -An -tx1 -j440 -N4 "$bundle" | tr -d ' \n')
-        case "$storage_media:$id" in nanokvm:4d564b4f|pro-sd:50564b4f|picokvm-sd:4b504b4f) ;; *) echo 'image targets another medium' >&2; exit 1 ;; esac
+        [ "$(onekvm_mbr_media "$bundle")" = "$storage_media" ] || {
+            echo 'image targets another medium' >&2; exit 3;
+        }
         boot_lba=$(onekvm_read_le32 "$bundle" 454)
         boot_sectors=$(onekvm_read_le32 "$bundle" 458)
         root_lba=$(onekvm_read_le32 "$bundle" 470)
@@ -283,9 +309,10 @@ preflight_image() {
             [ "$((boot_sectors % 2048))" -eq 0 ]
             [ "$boot_lba:$root_lba" = "$expected_boot_lba:$expected_root_lba" ]
             ;;
-        pro-emmc) [ "$boot_lba:$boot_sectors:$root_lba" = 306688:262144:568832 ] ;;
+        pro-emmc) : ;; # cmdline partitions from the validated storage layout
         # Boot partition and root A at their installed offsets; p2 holds only
         # the root image.
+        go-sd) [ "$boot_lba:$boot_sectors:$root_lba" = 2048:262144:264192 ] ;;
         picokvm-sd) [ "$boot_lba:$boot_sectors:$root_lba" = 32768:262144:294912 ] ;;
         *) exit 1 ;;
     esac
@@ -301,6 +328,10 @@ preflight_image() {
     img_mounted=1
     if [ "$storage_media" = nanokvm ]; then
         select_nanokvm_image_boot
+    elif [ "$storage_media" = go-sd ]; then
+        # Go release carriers have one FIT for slot A and no image-format file.
+        fit=$img_fat/boot-a.itb
+        [ -s "$fit" ] || exit 3
     elif [ "$storage_media" = picokvm-sd ]; then
         # The bundle hook reads the slot FIT and build ID by their bundle names.
         [ "$(cat "$img_fat/image-format")" = "$storage_media" ]
@@ -357,23 +388,30 @@ boot_mounted=0; img_mounted=0; bundle_mounted=0
 private_stage=
 trap cleanup EXIT
 trap 'exit 1' INT TERM
-if [ "$mode" = --locked ]; then
-    private_stage=$(mktemp -d "$fwroot/local.XXXXXX")
-    "$publisher" stage "$("$publisher" limit)" <"$bundle" >"$private_stage/image"
-    bundle=$private_stage/image
-else
-    case "$bundle" in "$fwroot"/upload.??????) ;; *) exit 2 ;; esac
-    [ -f "$bundle" ] && [ ! -L "$bundle" ] || exit 2
-fi
-kind=$(onekvm_detect_bundle "$bundle") || exit 3
 [ -r /usr/lib/onekvm/storage-layout.sh ] || {
     echo 'OneKVM: storage layout library missing' >&2
     exit 1
 }
 . /usr/lib/onekvm/storage-layout.sh
 onekvm_storage_links || { echo 'invalid boot medium' >&2; exit 1; }
+if [ "$mode" = --locked ]; then
+    private_stage=$(mktemp -d "$fwroot/local.XXXXXX")
+    set -- "$("$publisher" limit)"
+    if [ "$storage_media" = go-sd ]; then
+        # Keep the unused part of the Go SD image sparse in tmpfs. The
+        # signed image ends at root A plus the metadata and signature sectors.
+        set -- "$@" "$(((root_a_start + root_slot_size + 2) * 512))"
+    fi
+    "$publisher" stage "$@" <"$bundle" >"$private_stage/image"
+    bundle=$private_stage/image
+else
+    case "$bundle" in "$fwroot"/upload.??????) ;; *) exit 2 ;; esac
+    [ -f "$bundle" ] && [ ! -L "$bundle" ] || exit 2
+fi
+kind=$(onekvm_detect_bundle "$bundle") || exit 3
 case "$storage_media" in
     nanokvm) storage_backend=/usr/libexec/onekvm/nanokvm-bootchooser; bundle_hook= ;;
+    go-sd) storage_backend=/usr/libexec/onekvm/go-bootchooser; bundle_hook= ;;
     picokvm-sd)
         storage_backend=/usr/libexec/onekvm/picokvm-bootchooser
         bundle_hook=/usr/libexec/onekvm/picokvm-bundle-hook ;;

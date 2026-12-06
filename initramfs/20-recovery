@@ -305,13 +305,20 @@ recovery_load_payload() {
         info "OneKVM: recovery.zip is missing from the boot partition"
         return 1
     fi
+    recovery_unzip_payload "$boot/recovery.zip" || { recovery_boot_release; return 1; }
+    recovery_boot_release
+    recovery_unpack_tools && [ -x /usr/sbin/onekvm-recovery-web ]
+}
+
+recovery_unzip_payload() {
     msg "OneKVM: unpacking recovery.zip"
-    if ! unzip -o "$boot/recovery.zip" -d / >/dev/null 2>&1; then
-        recovery_boot_release
+    unzip -o "$1" -d / >/dev/null 2>&1 || {
         info "OneKVM: cannot unpack recovery.zip"
         return 1
-    fi
-    recovery_boot_release
+    }
+}
+
+recovery_unpack_tools() {
     if [ -f /usr/share/onekvm-recovery/tools.tar.xz ]; then
         tar -C / -xJf /usr/share/onekvm-recovery/tools.tar.xz || return 1
         rm -f /usr/share/onekvm-recovery/tools.tar.xz
@@ -328,7 +335,6 @@ recovery_load_payload() {
         /usr/sbin/onekvm-recovery-prepare-data 2>/dev/null || true
     chmod 0600 /etc/onekvm-recovery/key.pem 2>/dev/null || true
     chmod 0644 /usr/lib/onekvm-initramfs/*.ko 2>/dev/null || true
-    [ -x /usr/sbin/onekvm-recovery-web ]
 }
 
 recovery_load_oled() {
@@ -437,8 +443,7 @@ recovery_prepare_firmware_tmpfs() {
         return 0
     fi
     mount -t tmpfs -o mode=0750,size=80% tmpfs /run/onekvm-firmware ||
-        mount -t tmpfs -o mode=0750 tmpfs /run/onekvm-firmware ||
-        recovery_die "cannot mount firmware tmpfs"
+        mount -t tmpfs -o mode=0750 tmpfs /run/onekvm-firmware
 }
 
 recovery_start_network() {
@@ -519,10 +524,12 @@ recovery_console() {
 
     console_tty=$(recovery_console_tty)
     if recovery_web_enabled; then
-        recovery_prepare_firmware_tmpfs
+        recovery_prepare_firmware_tmpfs || recovery_die "cannot mount firmware tmpfs"
         recovery_start_network
         recovery_publish_network &
         recovery_start_web &
+    elif [ -x /usr/sbin/onekvm-recovery-install-fwup ]; then
+        recovery_prepare_firmware_tmpfs || info "OneKVM: cannot mount firmware tmpfs"
     fi
     if [ -x /usr/sbin/onekvm-recovery-web ]; then
         printf '<6>OneKVM recovery: HTTP 80/443 firmware, reset-user, factory-reset, reboot; USB SD + consoles\n' \
@@ -604,6 +611,9 @@ recovery_run() {
     recovery_board_enter
     if recovery_web_enabled; then
         recovery_load_payload || info "OneKVM: continuing without recovery web"
+    elif [ -f /usr/share/onekvm-recovery/recovery.zip ]; then
+        recovery_unzip_payload /usr/share/onekvm-recovery/recovery.zip &&
+            recovery_unpack_tools || info "OneKVM: continuing without console firmware install"
     fi
     recovery_boot_release
     recovery_assert_sd_unmounted

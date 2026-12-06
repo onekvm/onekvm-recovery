@@ -6,40 +6,34 @@ install=$root/initramfs/onekvm-recovery-install-fwup
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
+expect_kind() {
+    kind=$("$install" --detect "$work/$1")
+    [ "$kind" = "$2" ] || { echo "$1: expected $2, got $kind" >&2; exit 1; }
+}
+
 printf 'hsqs' >"$work/update.fwup"
-kind=$("$install" --detect "$work/update.fwup")
-[ "$kind" = fwup ] || {
-    echo "expected fwup, got $kind" >&2
-    exit 1
-}
+expect_kind update.fwup fwup
 
-python3 - "$work/installer.img" <<'PY'
+python3 - "$work" <<'PY'
+from pathlib import Path
 import sys
-path = sys.argv[1]
-data = bytearray(512)
-data[440:444] = b"\x4d\x56\x4b\x4f"
-data[510:512] = b"\x55\xaa"
-open(path, "wb").write(data)
-PY
-kind=$("$install" --detect "$work/installer.img")
-[ "$kind" = image ] || {
-    echo "expected image, got $kind" >&2
-    exit 1
-}
 
-# PicoKVM SD image: its own disk ID.
-python3 - "$work/picokvm.img" <<'PY'
-import sys
-data = bytearray(512)
-data[440:444] = bytes.fromhex("4b504b4f")
-data[510:512] = b"\x55\xaa"
-open(sys.argv[1], "wb").write(data)
+directory = Path(sys.argv[1])
+for name, disk_id in [("installer.img", "4d564b4f"), ("pro-sd.img", "50564b4f"),
+                      ("onekvm-nanokvm-go-sd.img", "47564b4f"), ("picokvm.img", "4b504b4f")]:
+    data = bytearray(512)
+    data[440:444] = bytes.fromhex(disk_id)
+    data[510:512] = b"\x55\xaa"
+    (directory / name).write_bytes(data)
 PY
-kind=$("$install" --detect "$work/picokvm.img")
-[ "$kind" = image ] || {
-    echo "expected PicoKVM image, got $kind" >&2
-    exit 1
-}
+for image in installer.img pro-sd.img onekvm-nanokvm-go-sd.img picokvm.img; do
+    expect_kind "$image" image
+done
+cp "$work/onekvm-nanokvm-go-sd.img" "$work/invalid-mbr.img"
+truncate -s 510 "$work/invalid-mbr.img"
+if "$install" --detect "$work/invalid-mbr.img" >/dev/null 2>&1; then
+    echo "Go disk ID without the MBR signature was accepted" >&2; exit 1
+fi
 
 # metadata.img: Pro eMMC (profile 3, media 2); picokvm-meta.img: PicoKVM SD
 # (profile 5, media 1).
@@ -138,6 +132,7 @@ write('squash.root', 0, 'squashfs', 110305280)
 write('erofs.root', 4096, 'erofs', 87261184)
 write('wide.root', 0, 'erofs', 87261184, incompat=0x80)
 write('emmc-erofs.img', 291241984, 'erofs', 87261184)
+write('emmc-current.img', 303104 * 512, 'squashfs', 110305280)
 PY
 [ "$(onekvm_root_image_bytes "$work/squash.root" 0)" = 110305280 ]
 [ "$(onekvm_root_image_bytes "$work/erofs.root" 4096)" = 87261184 ]
@@ -149,10 +144,7 @@ if onekvm_root_image_bytes "$work/erofs.root" 0 >/dev/null; then
     echo "root found at the wrong offset" >&2
     exit 1
 fi
-kind=$("$install" --detect "$work/emmc-erofs.img")
-[ "$kind" = emmc-image ] || {
-    echo "expected EROFS eMMC image, got $kind" >&2
-    exit 1
-}
+expect_kind emmc-erofs.img emmc-image
+expect_kind emmc-current.img emmc-image
 
 echo "install detect tests passed"

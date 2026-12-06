@@ -54,6 +54,7 @@ test: all command-wait-test test-pro-display
 	python3 tests/network-test.py ./onekvm-recovery-network-config "$$work/network.so"
 	sh tests/reset-user-test.sh
 	sh tests/install-detect-test.sh
+	sh tests/go-install-test.sh
 	sh tests/compact-image-boot-test.sh
 	sh tests/bounded-copy-test.sh
 	sh tests/block-device-wait-test.sh

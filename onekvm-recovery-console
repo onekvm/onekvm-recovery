@@ -64,5 +64,8 @@ printf '\r\n'
 if command -v onekvm-recovery-network >/dev/null 2>&1; then
     printf '%s\n' 'Recovery network: onekvm-recovery-network status | dhcp | static IP/prefix [gateway] | fallback IP/prefix'
 fi
+if [ -x /usr/sbin/onekvm-recovery-install-fwup ] && [ ! -x /usr/sbin/onekvm-recovery-web ]; then
+    printf '%s\n' 'Install signed firmware from the serial console with onekvm-recovery-install-fwup FILE'
+fi
 cd /
 exec sh -i

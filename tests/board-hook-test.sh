@@ -8,6 +8,7 @@ trap 'rm -rf "$work"' EXIT
 printf 'onekvm_storage_links() { :; }\n' >"$work/storage.sh"
 sed -e "s|/usr/lib/onekvm/storage-layout.sh|$work/storage.sh|g" \
     -e "s|/run/onekvm-boot-fat/status|$work/status|g" \
+    -e "s|/usr/share/onekvm-recovery/recovery.zip|$work/console.zip|g" \
     "$root/initramfs/20-recovery" >"$work/recovery.sh"
 . "$work/recovery.sh"
 info() { :; }
@@ -82,9 +83,18 @@ recovery_run
 [ "$(cat "$work/trace")" = "$(printf 'counter\nboard\npayload\numount\nrecovery')" ]
 rm "$work/trace"
 
-# Without the Recovery web, no payload is loaded and no warning is printed.
+# Without the Recovery web, an optional archive comes from the initramfs.
 info() { echo "info: $*" >>"$work/trace"; }
 ONEKVM_RECOVERY_WEB=0
 recovery_run
 [ "$(cat "$work/trace")" = "$(printf 'counter\nboard\numount\nrecovery')" ]
+rm "$work/trace"
+touch "$work/console.zip"
+recovery_unzip_payload() {
+    [ "$1" = "$work/console.zip" ] || return 1
+    echo console-archive >>"$work/trace"
+}
+recovery_unpack_tools() { echo console-tools >>"$work/trace"; }
+recovery_run
+[ "$(cat "$work/trace")" = "$(printf 'counter\nboard\nconsole-archive\nconsole-tools\numount\nrecovery')" ]
 echo 'board hook, counter and web switches and console selection passed'
