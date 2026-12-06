@@ -7,9 +7,14 @@ trap 'rm -rf "$work"' EXIT
 
 . "$root/initramfs/20-recovery"
 
-# Use a host block node only for the file-type check. The blockdev helper is
-# overridden below, so the test never reads or writes the host disk.
-disk=/dev/sda
+# Use any existing block node only for the file-type check. The mock below
+# supplies all capacity data. Containers may expose no block nodes at all.
+disk=$(find /dev -maxdepth 2 -type b -print -quit)
+if [ -z "$disk" ]; then
+    echo 'SKIP block-device capacity wait: no block nodes are exposed under /dev'
+    exit 0
+fi
+sleep() { :; }
 
 calls_file=$work/calls
 printf '0\n' >"$calls_file"
