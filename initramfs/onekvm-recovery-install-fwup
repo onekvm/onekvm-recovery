@@ -65,6 +65,7 @@ onekvm_validate_image_metadata() {
         nanokvm) expected_profile=1; expected_media_id=1; machine=onekvm-nanokvm ;;
         pro-sd) expected_profile=2; expected_media_id=1; machine=onekvm-nanokvm-pro ;;
         pro-emmc) expected_profile=3; expected_media_id=2; machine=onekvm-nanokvm-pro ;;
+        go-sd) expected_profile=4; expected_media_id=1; machine=onekvm-nanokvm-go ;;
         *) echo 'unknown target storage media' >&2; return 1 ;;
     esac
     [ "$(od -An -tu1 -j $((trailer + 20)) -N1 "$image" | tr -d ' \n')" = \
