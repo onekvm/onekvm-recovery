@@ -19,7 +19,7 @@
 
 #ifdef HAVE_OPENSSL
 #include <openssl/err.h>
-#include <openssl/ssl.h>
+#include "recovery-tls.h"
 #endif
 
 #define HTTP_PORT 80
@@ -27,8 +27,6 @@
 #define HEADER_LIMIT 8192
 #define MAX_STATIC (4LL * 1024 * 1024)
 #define DEFAULT_WWW "/usr/share/onekvm-recovery"
-#define DEFAULT_CERT "/etc/onekvm-recovery/cert.pem"
-#define DEFAULT_KEY "/etc/onekvm-recovery/key.pem"
 #define DEFAULT_CONFIG "/run/onekvm-recovery-config"
 #define INSTALL_FWUP "/usr/sbin/onekvm-recovery-install-fwup"
 #define PREPARE_DATA "/usr/sbin/onekvm-recovery-prepare-data"
@@ -38,8 +36,7 @@
 
 static const char *www_root = DEFAULT_WWW;
 #ifdef HAVE_OPENSSL
-static const char *cert_path = DEFAULT_CERT;
-static const char *key_path = DEFAULT_KEY;
+static SSL_CTX *tls_ctx;
 #endif
 static const char *config_path = DEFAULT_CONFIG;
 static const char *progress_path = DEFAULT_PROGRESS;
@@ -802,23 +799,10 @@ static void handle_client(int client, int tls)
 	struct conn conn = { .fd = client };
 
 #ifdef HAVE_OPENSSL
-	SSL_CTX *ctx = NULL;
 	if (tls) {
-		SSL_load_error_strings();
-		OpenSSL_add_ssl_algorithms();
-		ctx = SSL_CTX_new(TLS_server_method());
-		if (!ctx || SSL_CTX_use_certificate_file(ctx, cert_path, SSL_FILETYPE_PEM) != 1 ||
-		    SSL_CTX_use_PrivateKey_file(ctx, key_path, SSL_FILETYPE_PEM) != 1) {
-			if (ctx)
-				SSL_CTX_free(ctx);
-			close(client);
-			return;
-		}
-		conn.ssl = SSL_new(ctx);
+		conn.ssl = SSL_new(tls_ctx);
 		if (!conn.ssl || SSL_set_fd(conn.ssl, client) != 1 || SSL_accept(conn.ssl) != 1) {
-			if (conn.ssl)
-				SSL_free(conn.ssl);
-			SSL_CTX_free(ctx);
+			SSL_free(conn.ssl);
 			close(client);
 			return;
 		}
@@ -831,7 +815,6 @@ static void handle_client(int client, int tls)
 	if (conn.ssl) {
 		SSL_shutdown(conn.ssl);
 		SSL_free(conn.ssl);
-		SSL_CTX_free(ctx);
 	}
 #endif
 	close(client);
@@ -840,14 +823,23 @@ static void handle_client(int client, int tls)
 static int run_server(void)
 {
 	int http_fd = listen_port(HTTP_PORT);
-	int https_fd = listen_port(HTTPS_PORT);
+	int https_fd = -1;
 
 	if (http_fd < 0) {
 		perror("listen 80");
 		return 1;
 	}
-	if (https_fd < 0)
-		fprintf(stderr, "onekvm-recovery-web: port 443 unavailable\n");
+#ifdef HAVE_OPENSSL
+	tls_ctx = recovery_tls_context();
+	if (!tls_ctx) {
+		fprintf(stderr, "onekvm-recovery-web: cannot generate TLS credentials, serving HTTP only\n");
+		ERR_print_errors_fp(stderr);
+	} else {
+		https_fd = listen_port(HTTPS_PORT);
+		if (https_fd < 0)
+			fprintf(stderr, "onekvm-recovery-web: port 443 unavailable\n");
+	}
+#endif
 	signal(SIGCHLD, SIG_IGN);
 	for (;;) {
 		fd_set ready;
@@ -889,6 +881,9 @@ static int run_server(void)
 				close(client);
 		}
 	}
+#ifdef HAVE_OPENSSL
+	SSL_CTX_free(tls_ctx);
+#endif
 	return 1;
 }
 

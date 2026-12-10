@@ -333,6 +333,7 @@ recovery_unpack_tools() {
         /usr/sbin/onekvm-recovery-image \
         /usr/sbin/onekvm-recovery-install-fwup \
         /usr/sbin/onekvm-recovery-prepare-data 2>/dev/null || true
+    # Older recovery.zip archives still ship a TLS key.
     chmod 0600 /etc/onekvm-recovery/key.pem 2>/dev/null || true
     chmod 0644 /usr/lib/onekvm-initramfs/*.ko 2>/dev/null || true
 }
