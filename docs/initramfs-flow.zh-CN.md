@@ -72,14 +72,15 @@ Node.js，也不依赖正常系统的 `/usr/share/onekvm-ui`。
 /usr/share/onekvm-recovery/index.html
 ```
 
-同一 payload 还包含 C Web 服务器、TLS 证书和私钥、OpenSSL 库、刷写/校验工具及
+同一 payload 还包含 C Web 服务器、OpenSSL 库、刷写/校验工具及
 OLED 模块，配方最终把它们一起生成 `onekvm-recovery.zip`。SD installer 把 zip
 放入 boot FAT；RAUC `.fwup` 也携带它，bundle hook 或 Recovery 刷写脚本会更新
 `/boot/recovery.zip`。
 
 进入 Recovery 后，`20-recovery` 将 zip 解压到 initramfs 的 `/`。C 程序
 `onekvm-recovery-web` 默认从 `/usr/share/onekvm-recovery` 提供静态文件，在 80
-端口提供 HTTP、在 443 端口尽可能提供 HTTPS，并在同一进程处理上述同源 API。
+端口提供 HTTP，并处理上述同源 API。服务器每次启动都在内存中生成新的私钥和
+自签名证书，用于在 443 端口提供 HTTPS。生成失败时仅提供 HTTP。
 
 因此，修改 Recovery UI 后，仅执行 `onekvm-ui` 的本地 Vite 构建只能用于检查
 `dist-recovery/index.html`；要让设备实际使用新页面，仍须通过

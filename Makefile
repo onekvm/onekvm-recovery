@@ -3,7 +3,7 @@ CFLAGS ?= -O2
 WEB_CFLAGS ?= $(CFLAGS)
 WEB_LIBS ?= -ljson-c
 
-.PHONY: all clean test test-pro-display
+.PHONY: all clean test test-pro-display test-tls
 
 all: onekvm-recovery-read-key onekvm-recovery-boot-held onekvm-recovery-web onekvm-recovery-oled onekvm-recovery-sha256 onekvm-recovery-image onekvm-recovery-network-config
 
@@ -12,6 +12,7 @@ SHA_SRC = src/recovery-sha256.c
 NETWORK_SRC = src/recovery-network.c
 IMAGE_SRC = src/recovery-image.c
 IMAGE_LIBS = -lz -llzma
+TLS_SRC = src/recovery-tls.c
 
 onekvm-recovery-web onekvm-recovery-oled command-wait-test: src/recovery-display.h display/assets.h
 
@@ -23,6 +24,10 @@ onekvm-recovery-boot-held: src/onekvm-recovery-boot-held.c
 
 onekvm-recovery-web: src/onekvm-recovery-web.c $(DISPLAY_SRC) $(SHA_SRC) $(NETWORK_SRC) $(IMAGE_SRC)
 	$(CC) $(CPPFLAGS) $(WEB_CFLAGS) $(LDFLAGS) $(filter %.c,$^) -o $@ $(WEB_LIBS) $(IMAGE_LIBS)
+
+ifneq (,$(filter -DHAVE_OPENSSL -DHAVE_OPENSSL=%,$(WEB_CFLAGS)))
+onekvm-recovery-web: $(TLS_SRC) src/recovery-tls.h
+endif
 
 onekvm-recovery-oled: src/onekvm-recovery-oled.c $(DISPLAY_SRC) $(IMAGE_SRC)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $(filter %.c,$^) -o $@ $(IMAGE_LIBS)
@@ -44,7 +49,12 @@ test-pro-display:
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) tests/pro-display-test.c $(IMAGE_SRC) -o "$$work/test" $(IMAGE_LIBS) && \
 	"$$work/test" "$(OUTPUT_PREFIX)"
 
-test: all command-wait-test test-pro-display
+test-tls:
+	@work=$$(mktemp -d); trap 'rm -rf "$$work"' EXIT; \
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) tests/tls-test.c $(TLS_SRC) -o "$$work/test" -lssl -lcrypto && \
+	"$$work/test"
+
+test: all command-wait-test test-pro-display test-tls
 	@work=$$(mktemp -d); trap 'rm -rf "$$work"' EXIT; \
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DRECOVERY_SHA256_VECTOR_TEST -shared -fPIC $(LDFLAGS) $(SHA_SRC) -o "$$work/sha256.so" && \
 	python3 tests/sha256-test.py "$$work/sha256.so"

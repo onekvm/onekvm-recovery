@@ -83,17 +83,17 @@ Recovery payload at:
 /usr/share/onekvm-recovery/index.html
 ```
 
-The same payload contains the C web server, TLS certificate and key, OpenSSL
-libraries, flash/hash tools, and OLED modules. The recipe packages all of it as
-`onekvm-recovery.zip`. The SD installer places the zip on the boot FAT, and the
-RAUC `.fwup` also carries it so the bundle hook or Recovery installer can
-update `/boot/recovery.zip`.
+The same payload contains the C web server, OpenSSL libraries, flash/hash tools,
+and OLED modules. The recipe packages it as `onekvm-recovery.zip`. The SD
+installer places the zip on the boot FAT, and the RAUC `.fwup` also carries it
+so the bundle hook or Recovery installer can update `/boot/recovery.zip`.
 
 After `20-recovery` unpacks the zip into the initramfs `/`, the C
 `onekvm-recovery-web` program serves static files from
-`/usr/share/onekvm-recovery` by default. It listens on HTTP port 80, attempts
-HTTPS on port 443, and implements the same-origin APIs listed above in the same
-process.
+`/usr/share/onekvm-recovery` by default. It listens on HTTP port 80 and
+implements the same-origin APIs listed above. Each time the server starts, it
+generates a fresh private key and self-signed certificate in memory for HTTPS
+on port 443. If generation fails, it serves HTTP only.
 
 Consequently, a local Vite build after changing the Recovery UI is useful for
 checking `dist-recovery/index.html`, but it does not update a device. The
