@@ -111,6 +111,30 @@ install_image
 check_boot "$img_fat/boot-a.itb"
 [ "$(stat -c %s "$root_device")" = 65536 ]
 
+# V2 protects 16 data blocks with one tree block and two parity blocks.
+# Read back the full payload and reject a truncated image before slot changes.
+python3 - "$bundle" <<'PYTEST'
+import struct, sys
+with open(sys.argv[1], "r+b") as image:
+    image.seek(-512, 2)
+    trailer = bytearray(image.read(512))
+    image.seek(-512, 2)
+    image.write(b'V' * (3 * 4096))
+    struct.pack_into('<H', trailer, 16, 2)
+    struct.pack_into('<Q', trailer, 24, image.tell())
+    image.write(trailer)
+    image.seek(474)
+    image.write(struct.pack('<I', 19 * 8))
+PYTEST
+prepare_boot
+preflight_image
+install_image
+check_boot "$img_fat/boot-a.itb"
+[ "$(stat -c %s "$root_device")" = 77824 ]
+[ "$(tail -c 4 "$root_device")" = VVVV ]
+printf '\200' | dd of="$bundle" bs=1 seek=474 conv=notrunc 2>/dev/null
+if (preflight_image); then echo 'accepted short root partition' >&2; exit 1; fi
+
 prepare_boot
 kind=fwup
 extract=$test_dir/extract
