@@ -41,6 +41,17 @@ onekvm_root_image_bytes() {
     [ "$blocks" -lt $((1 << (32 - bits))) ] || return 1
     echo $((blocks << bits))
 }
+# V2 root partitions contain the filesystem, all SHA-256 tree levels
+# and two interleaved parity blocks per 253 protected blocks.
+onekvm_verity_bytes() {
+    level=$((($1 + 4095) / 4096))
+    protected=$level
+    while [ "$level" -gt 1 ]; do
+        level=$(((level + 127) / 128))
+        protected=$((protected + level))
+    done
+    echo $(((protected + 2 * ((protected + 252) / 253)) * 4096))
+}
 onekvm_validate_image_metadata() {
     image=$1
     expected_media=$2
@@ -55,7 +66,8 @@ onekvm_validate_image_metadata() {
         4f4e454b564d2d494d472d4d45544100 ] || {
         echo 'image metadata magic is missing' >&2; return 1;
     }
-    [ "$(onekvm_read_le16 "$image" $((trailer + 16)))" = 1 ] || {
+    image_version=$(onekvm_read_le16 "$image" $((trailer + 16))) || return 1
+    [ "$image_version" = 1 ] || [ "$image_version" = 2 ] || {
         echo 'unsupported image metadata version' >&2; return 1;
     }
     [ "$(onekvm_read_le16 "$image" $((trailer + 18)))" = "$metadata_size" ] || {
@@ -319,6 +331,13 @@ preflight_image() {
     root_offset=$((root_lba * 512))
     total=$(onekvm_root_image_bytes "$bundle" "$root_offset")
     [ "$total" -ge 65536 ] && [ "$total" -le "$((root_sectors * 512))" ] || exit 3
+    if [ "$image_version" = 2 ]; then
+        total=$(onekvm_verity_bytes "$total")
+        [ "$((root_offset + total))" -eq "$payload_size" ] || exit 3
+        if [ "$kind" != emmc-image ]; then
+            [ "$total" -eq "$((root_sectors * 512))" ] || exit 3
+        fi
+    fi
     rounded=$(((total + 511) / 512 * 512))
     [ "$((root_offset + rounded))" -le "$((raw_size - 512))" ]
     [ "$rounded" -le "$root_slot_bytes" ] &&

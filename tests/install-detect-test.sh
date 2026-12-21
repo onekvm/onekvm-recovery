@@ -59,7 +59,13 @@ write(sys.argv[1] + '/metadata.img', 3, 2, b'onekvm-nanokvm-pro')
 write(sys.argv[1] + '/picokvm-meta.img', 5, 1, b'onekvm-picokvm')
 PY
 ONEKVM_RECOVERY_LIBRARY_ONLY=1 . "$install"
+[ "$(onekvm_verity_bytes 68263640)" = 69361664 ]
+[ "$(onekvm_verity_bytes 101797888)" = 103428096 ]
 size=$(stat -c %s "$work/metadata.img")
+cp "$work/metadata.img" "$work/v2.img"
+printf '\002' | dd of="$work/v2.img" bs=1 seek=$((size - 512 + 16)) conv=notrunc 2>/dev/null
+onekvm_validate_image_metadata "$work/v2.img" pro-emmc "$size"
+[ "$image_version" = 2 ]
 onekvm_validate_image_metadata "$work/metadata.img" pro-emmc "$size"
 if onekvm_validate_image_metadata "$work/metadata.img" pro-sd "$size" 2>/dev/null; then
     echo "metadata accepted for wrong storage" >&2
